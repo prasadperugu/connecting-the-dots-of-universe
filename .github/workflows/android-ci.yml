@@ -2,9 +2,14 @@ name: Android CI
 
 on:
   push:
-    branches: [ main, f-v1-androidLibraries ]
+    branches: [ main ]
   pull_request:
-    branches: [ main, f-v1-androidLibraries ]
+    branches: [ main ]
+
+# Cancel stale runs when a newer commit is pushed to the same PR/branch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-and-test:
@@ -29,6 +34,14 @@ jobs:
 
       - name: Run unit tests & build debug APK
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: app/build/reports/tests/testDebugUnitTest/
+          retention-days: 7
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
