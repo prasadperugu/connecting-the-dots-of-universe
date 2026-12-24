@@ -1,67 +1,96 @@
 package dev.prasad.ctdou.ui.navigation
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
-import dev.prasad.ctdou.ui.createpost.CreatePostScreen
-import dev.prasad.ctdou.ui.postdetail.PostDetailScreen
-import dev.prasad.ctdou.ui.universe.UniverseRoute
-import dev.prasad.ctdou.ui.universe.UniverseViewModel
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.toRoute
+import dev.prasad.ctdou.ui.author.AuthorDetailRoute
+import dev.prasad.ctdou.ui.component.HubTab
+import dev.prasad.ctdou.ui.createpost.CreatePostRoute
+import dev.prasad.ctdou.ui.favorites.FavoritesRoute
+import dev.prasad.ctdou.ui.postdetail.PostDetailRoute as PostDetailScreenRoute
+import kotlinx.serialization.Serializable
 
 /**
- * Navigation routes passing postId instead of a stale post snapshot (sd_newsfeed.pdf Figure 3.5).
+ * Type-safe Navigation Compose routes for the 3-tab hub + detail screens.
  */
-sealed interface Screen {
-    data object NewsFeed : Screen
-    data class PostDetail(val postId: String) : Screen
-    data object CreatePost : Screen
-}
+@Serializable
+data object MainHubRoute
+
+@Serializable
+data class PostDetailRoute(val postId: String)
+
+@Serializable
+data class AuthorDetailRoute(val articleId: String)
+
+@Serializable
+data object CreatePostRoute
+
+@Serializable
+data object FavoritesRoute
 
 @Composable
-fun AppNavigator(
-    viewModel: UniverseViewModel = viewModel(factory = UniverseViewModel.Factory)
-) {
-    var currentScreen by remember { mutableStateOf<Screen>(Screen.NewsFeed) }
+fun AppNavigator() {
+    val navController = rememberNavController()
+    var selectedTab by rememberSaveable { mutableStateOf(HubTab.COSMOS) }
 
-    when (val screen = currentScreen) {
-        is Screen.NewsFeed -> {
-            UniverseRoute(
-                viewModel = viewModel,
+    NavHost(
+        navController = navController,
+        startDestination = MainHubRoute
+    ) {
+        composable<MainHubRoute> {
+            MainHubScreen(
+                selectedTab = selectedTab,
+                onTabSelected = { selectedTab = it },
                 onPostSelected = { postId ->
-                    currentScreen = Screen.PostDetail(postId)
+                    navController.navigate(PostDetailRoute(postId = postId))
+                },
+                onAuthorArticleSelected = { articleId ->
+                    navController.navigate(AuthorDetailRoute(articleId = articleId))
                 },
                 onCreatePostClicked = {
-                    currentScreen = Screen.CreatePost
+                    navController.navigate(CreatePostRoute)
+                },
+                onFavoritesClicked = {
+                    navController.navigate(FavoritesRoute)
                 }
             )
         }
-        is Screen.PostDetail -> {
-            val postFlow = remember(screen.postId) { viewModel.observePost(screen.postId) }
-            val post by postFlow.collectAsStateWithLifecycle(initialValue = null)
-
-            LaunchedEffect(screen.postId) {
-                viewModel.markPostViewed(screen.postId)
-            }
-
-            PostDetailScreen(
-                post = post,
-                onBackClicked = { currentScreen = Screen.NewsFeed },
-                onLikeClicked = { viewModel.toggleLike(screen.postId) },
-                onShareClicked = { viewModel.toggleShare(screen.postId) },
-                onBookmarkClicked = { viewModel.toggleBookmark(screen.postId) }
+        composable<PostDetailRoute> {
+            PostDetailScreenRoute(
+                onBackClicked = { navController.popBackStack() }
             )
         }
-        is Screen.CreatePost -> {
-            CreatePostScreen(
-                onBackClicked = { currentScreen = Screen.NewsFeed },
-                onPostCreated = { title, summary, contentHtml, imageUrl ->
-                    viewModel.createPost(title, summary, contentHtml, imageUrl)
-                    currentScreen = Screen.NewsFeed
+        composable<AuthorDetailRoute> { backStackEntry ->
+            val route = backStackEntry.toRoute<AuthorDetailRoute>()
+            AuthorDetailRoute(
+                articleId = route.articleId,
+                onBackClicked = { navController.popBackStack() }
+            )
+        }
+        composable<CreatePostRoute> {
+            CreatePostRoute(
+                onBackClicked = { navController.popBackStack() },
+                onPostSubmitted = { navController.popBackStack() }
+            )
+        }
+        composable<FavoritesRoute> {
+            FavoritesRoute(
+                onBackClicked = { navController.popBackStack() },
+                onSpacePostSelected = { postId ->
+                    navController.navigate(PostDetailRoute(postId = postId))
+                },
+                onAuthorArticleSelected = { articleId ->
+                    navController.navigate(AuthorDetailRoute(articleId = articleId))
+                },
+                onCanvasSelected = {
+                    selectedTab = HubTab.STUDIO
+                    navController.popBackStack()
                 }
             )
         }

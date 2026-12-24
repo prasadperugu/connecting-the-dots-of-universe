@@ -1,116 +1,65 @@
 package dev.prasad.ctdou.data.remote
 
+import dev.prasad.ctdou.data.remote.dto.toDomain
 import dev.prasad.ctdou.model.FeedPageResult
 import dev.prasad.ctdou.model.SpacePost
 import dev.prasad.ctdou.model.UserInteraction
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
-import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
+import javax.inject.Inject
+import javax.inject.Singleton
 
-open class SpaceNewsRemoteDataSource {
-
-    /**
-     * Fetches a page of articles using cursor/next-link pagination (sd_newsfeed.pdf Step 2, p. 22-23).
-     * Returns Result.failure on network/HTTP errors instead of silently swallowing them,
-     * so the repository can keep cached SSOT posts visible and surface an offline banner.
-     */
-    open suspend fun fetchArticles(
+/**
+ * Remote data source abstraction (sd_newsfeed.pdf Figure 3.4).
+ * Swappable between Retrofit implementation and fakes in tests.
+ */
+interface SpaceNewsRemoteDataSource {
+    suspend fun fetchArticles(
         pageUrl: String? = null,
-        limit: Int = DEFAULT_PAGE_LIMIT
-    ): Result<FeedPageResult> = withContext(Dispatchers.IO) {
-        val targetUrl = pageUrl ?: "$BASE_ARTICLES_URL?limit=$limit"
-        var connection: HttpURLConnection? = null
-        try {
-            val url = URL(targetUrl)
-            connection = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                setRequestProperty("Accept", "application/json")
-                connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
-            }
+        limit: Int = SpaceNewsApiService.DEFAULT_PAGE_LIMIT
+    ): Result<FeedPageResult>
 
-            val code = connection.responseCode
-            if (code == HttpURLConnection.HTTP_OK) {
-                val responseText = connection.inputStream.bufferedReader().use { it.readText() }
-                Result.success(parseFeedPage(responseText))
+    suspend fun syncInteraction(interaction: UserInteraction): Result<Unit>
+
+    fun getFallbackSpacePosts(): List<SpacePost>
+}
+
+@Singleton
+class RetrofitSpaceNewsRemoteDataSource @Inject constructor(
+    private val apiService: SpaceNewsApiService
+) : SpaceNewsRemoteDataSource {
+
+    override suspend fun fetchArticles(
+        pageUrl: String?,
+        limit: Int
+    ): Result<FeedPageResult> = withContext(Dispatchers.IO) {
+        try {
+            val dto = if (pageUrl.isNullOrBlank()) {
+                apiService.getArticles(limit = limit)
             } else {
-                Result.failure(IOException("HTTP $code while loading space news feed"))
+                apiService.getArticlesByUrl(pageUrl)
             }
+            Result.success(dto.toDomain())
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(e)
-        } finally {
-            connection?.disconnect()
         }
     }
 
     /**
-     * Simulates POST /v1/posts/{postId}/interactions or POST /v1/posts backend sync.
-     * Override in tests or replace with a real backend client when available.
+     * Spaceflight News API v4 is public read-only, so interaction writes stay simulated
+     * while the Retrofit POST contracts live in SpaceNewsApiService for a write-enabled backend.
      */
-    open suspend fun syncInteraction(interaction: UserInteraction): Result<Unit> = withContext(Dispatchers.IO) {
-        delay(250L)
-        Result.success(Unit)
-    }
-
-    internal fun parseFeedPage(jsonText: String): FeedPageResult {
-        val jsonObject = JSONObject(jsonText)
-        val nextUrl = if (jsonObject.isNull("next")) null else jsonObject.optString("next").ifBlank { null }
-        val results = jsonObject.optJSONArray("results") ?: return FeedPageResult(emptyList(), nextUrl)
-        val now = System.currentTimeMillis()
-        val posts = mutableListOf<SpacePost>()
-
-        for (i in 0 until results.length()) {
-            val item = results.getJSONObject(i)
-            val id = item.optLong("id", i.toLong()).toString()
-            val title = item.optString("title", "Space Discovery")
-            val summary = item.optString("summary", "Latest updates from the cosmos.")
-            val articleUrl = item.optString("url", "")
-            val imageUrl = item.optString("image_url", "")
-            val newsSite = item.optString("news_site", "Space News")
-            val publishedAt = item.optString("published_at", "Recently")
-
-            val escapedTitle = escapeHtml(title)
-            val escapedSite = escapeHtml(newsSite)
-            val escapedDate = escapeHtml(publishedAt.take(10))
-            val escapedSummary = escapeHtml(summary)
-
-            val htmlContent = """
-                <h1>$escapedTitle</h1>
-                <p><b>Source:</b> $escapedSite | <i>Published: $escapedDate</i></p>
-                <p>$escapedSummary</p>
-                <p>Astronomers and space exploration agencies continue to monitor these developments as humanity pushes the boundaries of space research.</p>
-                ${if (articleUrl.isNotBlank()) "<p><a href=\"$articleUrl\">Read the full report at $escapedSite</a></p>" else ""}
-            """.trimIndent()
-
-            posts.add(
-                SpacePost(
-                    id = id,
-                    title = title,
-                    summary = summary,
-                    contentHtml = htmlContent,
-                    imageUrl = imageUrl,
-                    newsSite = newsSite,
-                    publishedAt = publishedAt.take(10),
-                    url = articleUrl,
-                    likeCount = (id.hashCode().let { if (it == Int.MIN_VALUE) 0 else kotlin.math.abs(it) } % 240) + 10,
-                    shareCount = (id.hashCode().let { if (it == Int.MIN_VALUE) 0 else kotlin.math.abs(it) } % 43) + 2,
-                    attachmentCount = if (imageUrl.isNotEmpty()) 1 else 0,
-                    cachedAt = now,
-                    sortOrder = now - i
-                )
-            )
+    override suspend fun syncInteraction(interaction: UserInteraction): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            delay(250L)
+            Result.success(Unit)
         }
-        return FeedPageResult(posts = posts, nextPageUrl = nextUrl)
-    }
 
-    /**
-     * Offline seed data used only if the local DB is completely empty and initial network fetch fails.
-     */
-    fun getFallbackSpacePosts(): List<SpacePost> {
+    override fun getFallbackSpacePosts(): List<SpacePost> {
         val now = System.currentTimeMillis()
         return listOf(
             SpacePost(
@@ -140,16 +89,5 @@ open class SpaceNewsRemoteDataSource {
                 sortOrder = now - 1
             )
         )
-    }
-
-    private fun escapeHtml(value: String): String =
-        value.replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-
-    companion object {
-        private const val BASE_ARTICLES_URL = "https://api.spaceflightnewsapi.net/v4/articles/"
-        const val DEFAULT_PAGE_LIMIT = 15
-        private const val TIMEOUT_MS = 8000
     }
 }

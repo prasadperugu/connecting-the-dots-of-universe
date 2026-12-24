@@ -2,14 +2,15 @@ package dev.prasad.ctdou.data.repository
 
 import dev.prasad.ctdou.data.local.SpaceNewsLocalDataSource
 import dev.prasad.ctdou.data.remote.SpaceNewsRemoteDataSource
+import dev.prasad.ctdou.data.sync.SyncScheduler
+import dev.prasad.ctdou.di.ApplicationScope
+import dev.prasad.ctdou.di.IoDispatcher
 import dev.prasad.ctdou.model.InteractionStatus
 import dev.prasad.ctdou.model.InteractionType
 import dev.prasad.ctdou.model.SpacePost
 import dev.prasad.ctdou.model.UserInteraction
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,18 +22,28 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import javax.inject.Inject
+import javax.inject.Singleton
 
-class SpaceNewsRepository(
+/**
+ * Central repository enforcing Single Source of Truth (Backend -> Room DB -> Flow -> UI)
+ * and optimistic writes with ordered FIFO background sync (sd_newsfeed.pdf Steps 3-4).
+ */
+@Singleton
+class SpaceNewsRepository @Inject constructor(
     private val localDataSource: SpaceNewsLocalDataSource,
     private val remoteDataSource: SpaceNewsRemoteDataSource,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
-    private val initialBackoffMillis: Long = DEFAULT_INITIAL_BACKOFF_MS,
-    private val maxSyncAttempts: Int = DEFAULT_MAX_SYNC_ATTEMPTS
+    private val userRepository: UserRepository,
+    private val syncScheduler: SyncScheduler,
+    @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher,
+    @param:ApplicationScope private val scope: CoroutineScope
 ) {
     private val syncMutex = Mutex()
     private val _hasMorePages = MutableStateFlow(true)
     val hasMorePages: StateFlow<Boolean> = _hasMorePages.asStateFlow()
+
+    internal var initialBackoffMillis: Long = DEFAULT_INITIAL_BACKOFF_MS
+    internal var maxSyncAttempts: Int = DEFAULT_MAX_SYNC_ATTEMPTS
 
     @Volatile
     private var nextPageUrl: String? = null
@@ -54,16 +65,7 @@ class SpaceNewsRepository(
             list.count { it.type == InteractionType.CREATE_POST && it.status == InteractionStatus.FAILED }
         }
 
-    suspend fun loadInitialCache() = withContext(ioDispatcher) {
-        localDataSource.loadInitialCache()
-    }
-
-    /**
-     * Fetches the first page of the feed, persists it in SQLite (SSOT), applies eviction,
-     * and flushes queued offline interactions in FIFO order.
-     */
     suspend fun refreshFeed(): Result<Unit> = withContext(ioDispatcher) {
-        localDataSource.loadInitialCache()
         val result = remoteDataSource.fetchArticles(pageUrl = null)
         result.fold(
             onSuccess = { page ->
@@ -71,11 +73,12 @@ class SpaceNewsRepository(
                 _hasMorePages.value = page.nextPageUrl != null
                 localDataSource.upsertPosts(page.posts)
                 localDataSource.applyEvictionPolicy()
-                flushPendingInteractions()
+                if (!flushPendingInteractions()) {
+                    syncScheduler.schedulePendingSync()
+                }
                 Result.success(Unit)
             },
             onFailure = { error ->
-                // Seed offline sample posts ONLY if local cache is completely empty
                 if (localDataSource.getCurrentPosts().isEmpty()) {
                     localDataSource.upsertPosts(remoteDataSource.getFallbackSpacePosts())
                 }
@@ -84,10 +87,6 @@ class SpaceNewsRepository(
         )
     }
 
-    /**
-     * Cursor-based pagination (sd_newsfeed.pdf Step 2, p. 22-23).
-     * Loads the next page using the backend's `next` URL and appends into SQLite SSOT.
-     */
     suspend fun loadNextPage(): Result<Boolean> = withContext(ioDispatcher) {
         val cursorUrl = nextPageUrl ?: return@withContext Result.success(false)
         if (isLoadingPage) return@withContext Result.success(false)
@@ -104,21 +103,13 @@ class SpaceNewsRepository(
                     localDataSource.applyEvictionPolicy()
                     Result.success(hasMore)
                 },
-                onFailure = { error ->
-                    Result.failure(error)
-                }
+                onFailure = { error -> Result.failure(error) }
             )
         } finally {
             isLoadingPage = false
         }
     }
 
-    /**
-     * Optimistic Like interaction (sd_newsfeed.pdf Figure 3.8).
-     * 1. Immediately updates local DB (SSOT) so feed & detail screens both update reactively.
-     * 2. Persists interaction in AUTOINCREMENT queue.
-     * 3. Flushes queue in FIFO order with exponential backoff & rollback on permanent failure.
-     */
     fun toggleLike(postId: String) {
         scope.launch {
             var isNowLiked: Boolean? = null
@@ -132,18 +123,12 @@ class SpaceNewsRepository(
             }
             val nowLiked = isNowLiked ?: return@launch
             enqueueAndFlush(
-                UserInteraction(
-                    id = UUID.randomUUID().toString(),
-                    postId = postId,
-                    type = if (nowLiked) InteractionType.LIKE else InteractionType.UNLIKE
-                )
+                postId = postId,
+                type = if (nowLiked) InteractionType.LIKE else InteractionType.UNLIKE
             )
         }
     }
 
-    /**
-     * Optimistic Share interaction.
-     */
     fun toggleShare(postId: String) {
         scope.launch {
             var isNowShared: Boolean? = null
@@ -157,19 +142,12 @@ class SpaceNewsRepository(
             }
             val nowShared = isNowShared ?: return@launch
             enqueueAndFlush(
-                UserInteraction(
-                    id = UUID.randomUUID().toString(),
-                    postId = postId,
-                    type = if (nowShared) InteractionType.SHARE else InteractionType.UNSHARE
-                )
+                postId = postId,
+                type = if (nowShared) InteractionType.SHARE else InteractionType.UNSHARE
             )
         }
     }
 
-    /**
-     * Optimistic Bookmark interaction (sd_newsfeed.pdf p. 38-39).
-     * Bookmarked posts are also protected from LRU/TTL cache eviction.
-     */
     fun toggleBookmark(postId: String) {
         scope.launch {
             var isNowBookmarked: Boolean? = null
@@ -180,29 +158,24 @@ class SpaceNewsRepository(
             }
             val nowBookmarked = isNowBookmarked ?: return@launch
             enqueueAndFlush(
-                UserInteraction(
-                    id = UUID.randomUUID().toString(),
-                    postId = postId,
-                    type = if (nowBookmarked) InteractionType.BOOKMARK else InteractionType.UNBOOKMARK
-                )
+                postId = postId,
+                type = if (nowBookmarked) InteractionType.BOOKMARK else InteractionType.UNBOOKMARK
             )
         }
     }
 
-    /**
-     * Optimistic Post Creation.
-     */
     fun createPost(title: String, summary: String, contentHtml: String, imageUrl: String) {
         scope.launch {
             val now = System.currentTimeMillis()
             val newPostId = "local-${UUID.randomUUID()}"
-            val cleanImageUrl = imageUrl.trim()
+            val cleanTitle = title.trim()
+            val cleanSummary = summary.trim().ifEmpty { cleanTitle }
             val newPost = SpacePost(
                 id = newPostId,
-                title = title.trim(),
-                summary = summary.trim().ifEmpty { title.trim() },
-                contentHtml = contentHtml.ifBlank { "<h1>${title.trim()}</h1><p>${summary.trim()}</p>" },
-                imageUrl = cleanImageUrl.ifEmpty { DEFAULT_POST_IMAGE_URL },
+                title = cleanTitle,
+                summary = cleanSummary,
+                contentHtml = contentHtml.ifBlank { "<h1>$cleanTitle</h1><p>$cleanSummary</p>" },
+                imageUrl = imageUrl.trim().ifEmpty { DEFAULT_POST_IMAGE_URL },
                 newsSite = "Space Lover Post",
                 publishedAt = "Just now",
                 isUserCreated = true,
@@ -213,14 +186,9 @@ class SpaceNewsRepository(
             )
             localDataSource.addPost(newPost)
             enqueueAndFlush(
-                UserInteraction(
-                    id = UUID.randomUUID().toString(),
-                    postId = newPostId,
-                    type = InteractionType.CREATE_POST,
-                    payload = newPost.title,
-                    timestamp = now,
-                    updatedAt = now
-                )
+                postId = newPostId,
+                type = InteractionType.CREATE_POST,
+                payload = cleanTitle
             )
         }
     }
@@ -233,25 +201,52 @@ class SpaceNewsRepository(
 
     fun retryPendingSync() {
         scope.launch {
-            flushPendingInteractions()
-        }
-    }
-
-    internal suspend fun flushPendingInteractions() {
-        syncMutex.withLock {
-            val orderedQueue = localDataSource.getPendingOrFailedInteractionsOrdered()
-            for (interaction in orderedQueue) {
-                syncSingleInteractionWithBackoff(interaction)
+            if (!flushPendingInteractions()) {
+                syncScheduler.schedulePendingSync()
             }
         }
     }
 
-    private suspend fun enqueueAndFlush(interaction: UserInteraction) {
-        localDataSource.enqueueInteraction(interaction)
-        flushPendingInteractions()
+    /**
+     * Flushes queued interactions strictly in FIFO db_id order.
+     * Returns true when no retryable items remain.
+     */
+    internal suspend fun flushPendingInteractions(): Boolean = syncMutex.withLock {
+        val orderedQueue = localDataSource.getPendingOrFailedInteractionsOrdered()
+        var allResolved = true
+        for (interaction in orderedQueue) {
+            val succeeded = syncSingleInteractionWithBackoff(interaction)
+            if (!succeeded && interaction.type == InteractionType.CREATE_POST) {
+                allResolved = false
+            }
+        }
+        allResolved
     }
 
-    private suspend fun syncSingleInteractionWithBackoff(interaction: UserInteraction) {
+    private suspend fun enqueueAndFlush(
+        postId: String,
+        type: InteractionType,
+        payload: String = ""
+    ) {
+        val session = userRepository.getSession()
+        val now = System.currentTimeMillis()
+        localDataSource.enqueueInteraction(
+            UserInteraction(
+                id = UUID.randomUUID().toString(),
+                postId = postId,
+                userId = session.userId,
+                type = type,
+                payload = payload,
+                timestamp = now,
+                updatedAt = now
+            )
+        )
+        if (!flushPendingInteractions()) {
+            syncScheduler.schedulePendingSync()
+        }
+    }
+
+    private suspend fun syncSingleInteractionWithBackoff(interaction: UserInteraction): Boolean {
         var attempts = interaction.failureCount
         var backoffDelay = initialBackoffMillis
 
@@ -260,7 +255,7 @@ class SpaceNewsRepository(
             val result = remoteDataSource.syncInteraction(interaction)
             if (result.isSuccess) {
                 localDataSource.removeInteraction(interaction.id)
-                return
+                return true
             }
 
             val now = System.currentTimeMillis()
@@ -275,16 +270,17 @@ class SpaceNewsRepository(
                 backoffDelay *= 2
             } else {
                 handlePermanentFailure(interaction, attempts, now)
+                return false
             }
         }
+        return false
     }
 
-    /**
-     * Error handling strategy (sd_newsfeed.pdf p. 40):
-     * - For non-critical actions (like/share/bookmark), mark CANCELLED and roll back UI state.
-     * - For critical actions (CREATE_POST), retain as FAILED so the user can retry manually.
-     */
-    private fun handlePermanentFailure(interaction: UserInteraction, attempts: Int, now: Long) {
+    private suspend fun handlePermanentFailure(
+        interaction: UserInteraction,
+        attempts: Int,
+        now: Long
+    ) {
         if (interaction.type == InteractionType.CREATE_POST) {
             localDataSource.updateInteractionStatus(
                 interactionId = interaction.id,
@@ -304,7 +300,7 @@ class SpaceNewsRepository(
         rollbackOptimisticMutation(interaction)
     }
 
-    private fun rollbackOptimisticMutation(interaction: UserInteraction) {
+    private suspend fun rollbackOptimisticMutation(interaction: UserInteraction) {
         localDataSource.updatePost(interaction.postId) { post ->
             when (interaction.type) {
                 InteractionType.LIKE -> post.copy(

@@ -1,14 +1,13 @@
 package dev.prasad.ctdou.ui.universe
 
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.viewModelScope
-import androidx.lifecycle.viewmodel.initializer
-import androidx.lifecycle.viewmodel.viewModelFactory
-import dev.prasad.ctdou.CtdouApp
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.prasad.ctdou.data.repository.AuthorRepository
+import dev.prasad.ctdou.data.repository.CanvasRepository
 import dev.prasad.ctdou.data.repository.SpaceNewsRepository
-import dev.prasad.ctdou.model.SpacePost
-import kotlinx.coroutines.flow.Flow
+import dev.prasad.ctdou.ui.model.PostPreviewUiModel
+import dev.prasad.ctdou.ui.model.toPreviewUiModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -16,9 +15,19 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+enum class FeedCategory(val label: String) {
+    ALL("All"),
+    NASA("NASA"),
+    WEBB("Webb"),
+    MISSIONS("Missions")
+}
 
 data class UniverseUiState(
-    val posts: List<SpacePost> = emptyList(),
+    val posts: List<PostPreviewUiModel> = emptyList(),
+    val selectedCategory: FeedCategory = FeedCategory.ALL,
+    val totalSavedCount: Int = 0,
     val isLoading: Boolean = false,
     val isLoadingMore: Boolean = false,
     val hasMorePages: Boolean = true,
@@ -28,29 +37,48 @@ data class UniverseUiState(
 )
 
 private data class FeedControlState(
+    val selectedCategory: FeedCategory = FeedCategory.ALL,
     val isLoading: Boolean = false,
     val isLoadingMore: Boolean = false,
     val errorMessage: String? = null
 )
 
-class UniverseViewModel(private val repository: SpaceNewsRepository) : ViewModel() {
+@HiltViewModel
+class UniverseViewModel @Inject constructor(
+    private val repository: SpaceNewsRepository,
+    authorRepository: AuthorRepository,
+    canvasRepository: CanvasRepository
+) : ViewModel() {
 
     private val controlState = MutableStateFlow(FeedControlState(isLoading = true))
+
+    private val totalSavedCountFlow = combine(
+        repository.observeFeed(),
+        authorRepository.observeBookmarked(),
+        canvasRepository.observeBookmarked()
+    ) { spacePosts, authorSaved, canvasSaved ->
+        spacePosts.count { it.isBookmarked } + authorSaved.size + canvasSaved.size
+    }
 
     val uiState: StateFlow<UniverseUiState> = combine(
         repository.observeFeed(),
         repository.hasMorePages,
         repository.observePendingInteractionCount(),
-        repository.observeFailedCreatePostCount(),
+        totalSavedCountFlow,
         controlState
-    ) { posts, hasMore, pendingCount, failedCreateCount, control ->
+    ) { posts, hasMore, pendingCount, totalSaved, control ->
+        val filtered = posts
+            .map { it.toPreviewUiModel() }
+            .filter { post -> matchesCategory(post, control.selectedCategory) }
+
         UniverseUiState(
-            posts = posts,
+            posts = filtered,
+            selectedCategory = control.selectedCategory,
+            totalSavedCount = totalSaved,
             isLoading = control.isLoading,
             isLoadingMore = control.isLoadingMore,
-            hasMorePages = hasMore,
+            hasMorePages = hasMore && control.selectedCategory == FeedCategory.ALL,
             pendingSyncCount = pendingCount,
-            failedCreatePostCount = failedCreateCount,
             errorMessage = control.errorMessage
         )
     }.stateIn(
@@ -60,18 +88,14 @@ class UniverseViewModel(private val repository: SpaceNewsRepository) : ViewModel
     )
 
     init {
-        viewModelScope.launch {
-            repository.loadInitialCache()
-            refreshFeed()
-        }
+        refreshFeed()
     }
 
-    fun observePost(postId: String): Flow<SpacePost?> = repository.observePost(postId)
+    fun selectCategory(category: FeedCategory) {
+        controlState.update { it.copy(selectedCategory = category) }
+    }
 
     fun refreshFeed() {
-        if (controlState.value.isLoading && controlState.value.errorMessage != null) {
-            return
-        }
         controlState.update { it.copy(isLoading = true, errorMessage = null) }
         viewModelScope.launch {
             val result = repository.refreshFeed()
@@ -79,7 +103,7 @@ class UniverseViewModel(private val repository: SpaceNewsRepository) : ViewModel
                 it.copy(
                     isLoading = false,
                     errorMessage = if (result.isFailure) {
-                        "Offline mode: showing cached posts. Check your connection and try refreshing."
+                        "Offline mode: showing cached posts."
                     } else {
                         null
                     }
@@ -112,36 +136,18 @@ class UniverseViewModel(private val repository: SpaceNewsRepository) : ViewModel
         controlState.update { it.copy(errorMessage = null) }
     }
 
-    fun toggleLike(postId: String) {
-        repository.toggleLike(postId)
-    }
+    fun toggleLike(postId: String) = repository.toggleLike(postId)
+    fun toggleShare(postId: String) = repository.toggleShare(postId)
+    fun toggleBookmark(postId: String) = repository.toggleBookmark(postId)
+    fun retryPendingSync() = repository.retryPendingSync()
 
-    fun toggleShare(postId: String) {
-        repository.toggleShare(postId)
-    }
-
-    fun toggleBookmark(postId: String) {
-        repository.toggleBookmark(postId)
-    }
-
-    fun markPostViewed(postId: String) {
-        repository.markPostViewed(postId)
-    }
-
-    fun retryPendingSync() {
-        repository.retryPendingSync()
-    }
-
-    fun createPost(title: String, summary: String, contentHtml: String, imageUrl: String) {
-        repository.createPost(title, summary, contentHtml, imageUrl)
-    }
-
-    companion object {
-        val Factory = viewModelFactory {
-            initializer {
-                val app = this[APPLICATION_KEY] as CtdouApp
-                UniverseViewModel(app.container.spaceNewsRepository)
-            }
+    private fun matchesCategory(post: PostPreviewUiModel, category: FeedCategory): Boolean {
+        val text = "${post.title} ${post.summary} ${post.sourceLabel}".lowercase()
+        return when (category) {
+            FeedCategory.ALL -> true
+            FeedCategory.NASA -> text.contains("nasa") || text.contains("artemis") || text.contains("jpl")
+            FeedCategory.WEBB -> text.contains("webb") || text.contains("jwst") || text.contains("telescope")
+            FeedCategory.MISSIONS -> text.contains("launch") || text.contains("mission") || text.contains("rocket") || text.contains("spacex") || text.contains("orbit")
         }
     }
 }

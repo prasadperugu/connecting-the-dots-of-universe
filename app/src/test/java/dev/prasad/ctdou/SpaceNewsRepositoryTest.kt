@@ -3,19 +3,29 @@ package dev.prasad.ctdou
 import dev.prasad.ctdou.data.local.PostsDao
 import dev.prasad.ctdou.data.local.SpaceNewsLocalDataSource
 import dev.prasad.ctdou.data.local.UserInteractionsDao
+import dev.prasad.ctdou.data.local.room.PostEntity
+import dev.prasad.ctdou.data.local.room.UserInteractionEntity
+import dev.prasad.ctdou.data.local.room.toEntity
 import dev.prasad.ctdou.data.remote.SpaceNewsRemoteDataSource
 import dev.prasad.ctdou.data.repository.SpaceNewsRepository
+import dev.prasad.ctdou.data.repository.UserRepository
+import dev.prasad.ctdou.data.repository.UserSession
+import dev.prasad.ctdou.data.sync.SyncScheduler
 import dev.prasad.ctdou.model.FeedPageResult
 import dev.prasad.ctdou.model.InteractionStatus
 import dev.prasad.ctdou.model.InteractionType
 import dev.prasad.ctdou.model.SpacePost
 import dev.prasad.ctdou.model.UserInteraction
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -26,7 +36,7 @@ import java.io.IOException
 class SpaceNewsRepositoryTest {
 
     @Test
-    fun refreshFeed_andCursorPagination_appendWithoutDuplicates() = runBlocking {
+    fun refreshFeed_andCursorPagination_appendWithoutDuplicates() = runTest {
         val postsDao = FakePostsDao()
         val interactionsDao = FakeUserInteractionsDao()
         val remote = FakeRemoteDataSource(
@@ -45,7 +55,7 @@ class SpaceNewsRepositoryTest {
                 )
             )
         )
-        val repo = createRepository(postsDao, interactionsDao, remote)
+        val repo = createRepository(postsDao, interactionsDao, remote, this)
 
         assertTrue(repo.refreshFeed().isSuccess)
         assertTrue(repo.hasMorePages.value)
@@ -59,56 +69,59 @@ class SpaceNewsRepositoryTest {
     }
 
     @Test
-    fun optimisticLike_permanentFailure_rollsBackAndMarksCancelled() = runBlocking {
+    fun optimisticLike_permanentFailure_rollsBackAndMarksCancelled() = runTest {
         val postsDao = FakePostsDao()
         val interactionsDao = FakeUserInteractionsDao()
-        postsDao.insertOrReplacePost(samplePost("1", "Mars Update", likeCount = 10))
+        postsDao.insertOrReplacePost(samplePost("1", "Mars Update", likeCount = 10).toEntity())
         val remote = FakeRemoteDataSource(
             syncResultProvider = { Result.failure(IOException("Network down")) }
         )
-        val repo = createRepository(postsDao, interactionsDao, remote)
-        repo.loadInitialCache()
+        val repo = createRepository(postsDao, interactionsDao, remote, this)
 
         repo.toggleLike("1")
+        advanceUntilIdle()
 
         val post = repo.observePost("1").first()!!
         assertFalse(post.isLiked)
         assertEquals(10, post.likeCount)
-        val recorded = interactionsDao.getAllInteractionsOrdered().single()
+        val recorded = interactionsDao.getAllOrdered().single()
         assertEquals(InteractionType.LIKE, recorded.type)
         assertEquals(InteractionStatus.CANCELLED, recorded.status)
         assertEquals(3, recorded.failureCount)
     }
 
     @Test
-    fun createPost_permanentFailure_keepsPostAndMarksFailedForRetry() = runBlocking {
+    fun createPost_permanentFailure_keepsPostSchedulesWorkManagerAndMarksFailed() = runTest {
         val postsDao = FakePostsDao()
         val interactionsDao = FakeUserInteractionsDao()
+        val syncScheduler = FakeSyncScheduler()
         val remote = FakeRemoteDataSource(
             syncResultProvider = { Result.failure(IOException("Offline")) }
         )
-        val repo = createRepository(postsDao, interactionsDao, remote)
+        val repo = createRepository(postsDao, interactionsDao, remote, this, syncScheduler)
 
         repo.createPost("Europa Plume", "Ice plume spotted", "<b>Detail</b>", "")
+        advanceUntilIdle()
 
         val feed = repo.observeFeed().first()
         assertEquals(1, feed.size)
         assertTrue(feed.single().isUserCreated)
         assertEquals(1, repo.observeFailedCreatePostCount().first())
-        val interaction = interactionsDao.getAllInteractionsOrdered().single()
+        assertEquals(1, syncScheduler.scheduledCount)
+        val interaction = interactionsDao.getAllOrdered().single()
         assertEquals(InteractionType.CREATE_POST, interaction.type)
         assertEquals(InteractionStatus.FAILED, interaction.status)
     }
 
     @Test
-    fun offlineRefresh_keepsExistingCachedPostsAndReturnsFailure() = runBlocking {
+    fun offlineRefresh_keepsExistingCachedPostsAndReturnsFailure() = runTest {
         val postsDao = FakePostsDao()
         val interactionsDao = FakeUserInteractionsDao()
-        postsDao.insertOrReplacePost(samplePost("cached-1", "Cached Article"))
+        postsDao.insertOrReplacePost(samplePost("cached-1", "Cached Article").toEntity())
         val remote = FakeRemoteDataSource(
             pages = mapOf(null to Result.failure(IOException("No internet")))
         )
-        val repo = createRepository(postsDao, interactionsDao, remote)
+        val repo = createRepository(postsDao, interactionsDao, remote, this)
 
         val result = repo.refreshFeed()
 
@@ -117,40 +130,38 @@ class SpaceNewsRepositoryTest {
     }
 
     @Test
-    fun fifoQueue_flushesInteractionsInInsertionOrder() = runBlocking {
+    fun fifoQueue_flushesInteractionsInInsertionOrder() = runTest {
         val postsDao = FakePostsDao()
         val interactionsDao = FakeUserInteractionsDao()
-        postsDao.insertOrReplacePost(samplePost("1", "Star"))
+        postsDao.insertOrReplacePost(samplePost("1", "Star").toEntity())
+        val now = System.currentTimeMillis()
         interactionsDao.enqueue(
-            UserInteraction(id = "r1", postId = "1", type = InteractionType.LIKE)
+            UserInteractionEntity(requestId = "r1", postId = "1", userId = "u1", type = InteractionType.LIKE, timestamp = now, updatedAt = now)
         )
         interactionsDao.enqueue(
-            UserInteraction(id = "r2", postId = "1", type = InteractionType.BOOKMARK)
+            UserInteractionEntity(requestId = "r2", postId = "1", userId = "u1", type = InteractionType.BOOKMARK, timestamp = now, updatedAt = now)
         )
         interactionsDao.enqueue(
-            UserInteraction(id = "r3", postId = "1", type = InteractionType.UNLIKE)
+            UserInteractionEntity(requestId = "r3", postId = "1", userId = "u1", type = InteractionType.UNLIKE, timestamp = now, updatedAt = now)
         )
         val remote = FakeRemoteDataSource()
-        val repo = createRepository(postsDao, interactionsDao, remote)
-        repo.loadInitialCache()
+        val repo = createRepository(postsDao, interactionsDao, remote, this)
 
-        repo.flushPendingInteractions()
+        val allResolved = repo.flushPendingInteractions()
 
-        assertEquals(
-            listOf("r1", "r2", "r3"),
-            remote.syncedRequestIds
-        )
-        assertTrue(interactionsDao.getAllInteractionsOrdered().isEmpty())
+        assertTrue(allResolved)
+        assertEquals(listOf("r1", "r2", "r3"), remote.syncedRequestIds)
+        assertTrue(interactionsDao.getAllOrdered().isEmpty())
     }
 
     @Test
-    fun offlineRefresh_onEmptyDb_seedsFallbackPosts() = runBlocking {
+    fun offlineRefresh_onEmptyDb_seedsFallbackPosts() = runTest {
         val postsDao = FakePostsDao()
         val interactionsDao = FakeUserInteractionsDao()
         val remote = FakeRemoteDataSource(
             pages = mapOf(null to Result.failure(IOException("No internet")))
         )
-        val repo = createRepository(postsDao, interactionsDao, remote)
+        val repo = createRepository(postsDao, interactionsDao, remote, this)
 
         val result = repo.refreshFeed()
 
@@ -161,17 +172,23 @@ class SpaceNewsRepositoryTest {
     private fun createRepository(
         postsDao: PostsDao,
         interactionsDao: UserInteractionsDao,
-        remote: SpaceNewsRemoteDataSource
+        remote: SpaceNewsRemoteDataSource,
+        testScope: TestScope,
+        syncScheduler: SyncScheduler = FakeSyncScheduler()
     ): SpaceNewsRepository {
+        val dispatcher = StandardTestDispatcher(testScope.testScheduler)
         val local = SpaceNewsLocalDataSource(postsDao, interactionsDao)
         return SpaceNewsRepository(
             localDataSource = local,
             remoteDataSource = remote,
-            ioDispatcher = Dispatchers.Unconfined,
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
-            initialBackoffMillis = 0L,
+            userRepository = FakeUserRepository(),
+            syncScheduler = syncScheduler,
+            ioDispatcher = dispatcher,
+            scope = CoroutineScope(dispatcher)
+        ).apply {
+            initialBackoffMillis = 0L
             maxSyncAttempts = 3
-        )
+        }
     }
 
     private fun samplePost(id: String, title: String, likeCount: Int = 5) = SpacePost(
@@ -183,10 +200,32 @@ class SpaceNewsRepositoryTest {
     )
 }
 
+private class FakeSyncScheduler : SyncScheduler {
+    var scheduledCount = 0
+    override fun schedulePendingSync() {
+        scheduledCount++
+    }
+}
+
+private class FakeUserRepository : UserRepository {
+    private val session = UserSession(
+        userId = "test-user",
+        accessToken = "test-access",
+        refreshToken = "test-refresh"
+    )
+
+    override fun observeSession(): Flow<UserSession> = MutableStateFlow(session)
+    override suspend fun getSession(): UserSession = session
+    override suspend fun updateTokens(accessToken: String, refreshToken: String) = Unit
+    override suspend fun clearSession() = Unit
+    override fun getCurrentAccessTokenBlocking(): String = session.accessToken
+    override fun refreshAccessTokenBlocking(expiredToken: String?): String = "refreshed"
+}
+
 private class FakeRemoteDataSource(
     private val pages: Map<String?, Result<FeedPageResult>> = emptyMap(),
     private val syncResultProvider: (UserInteraction) -> Result<Unit> = { Result.success(Unit) }
-) : SpaceNewsRemoteDataSource() {
+) : SpaceNewsRemoteDataSource {
     val syncedRequestIds = mutableListOf<String>()
 
     override suspend fun fetchArticles(pageUrl: String?, limit: Int): Result<FeedPageResult> {
@@ -197,91 +236,88 @@ private class FakeRemoteDataSource(
         syncedRequestIds.add(interaction.id)
         return syncResultProvider(interaction)
     }
+
+    override fun getFallbackSpacePosts(): List<SpacePost> = listOf(
+        SpacePost(id = "seed-1", title = "Fallback", summary = "Offline seed")
+    )
 }
 
 private class FakePostsDao : PostsDao {
-    private val storage = linkedMapOf<String, SpacePost>()
+    private val state = MutableStateFlow<Map<String, PostEntity>>(linkedMapOf())
 
-    override fun getAllPosts(): List<SpacePost> = storage.values.toList()
+    override fun observeAllPosts(): Flow<List<PostEntity>> = state.map { it.values.toList() }
 
-    override fun getPostById(postId: String): SpacePost? = storage[postId]
+    override fun observePostById(postId: String): Flow<PostEntity?> = state.map { it[postId] }
 
-    override fun insertOrReplacePost(post: SpacePost) {
-        storage[post.id] = post
+    override suspend fun getAllPosts(): List<PostEntity> = state.value.values.toList()
+
+    override suspend fun getPostById(postId: String): PostEntity? = state.value[postId]
+
+    override suspend fun insertOrReplacePost(post: PostEntity) {
+        state.value = state.value.toMutableMap().apply { put(post.id, post) }
     }
 
-    override fun upsertPostsPreservingState(newPosts: List<SpacePost>, protectedPostIds: Set<String>) {
-        newPosts.forEach { incoming ->
-            val existing = storage[incoming.id]
-            storage[incoming.id] = when {
-                existing == null -> incoming
-                existing.isUserCreated || incoming.id in protectedPostIds -> existing
-                else -> incoming.copy(
-                    isLiked = existing.isLiked,
-                    isShared = existing.isShared,
-                    isBookmarked = existing.isBookmarked
-                )
-            }
+    override suspend fun insertOrReplacePosts(posts: List<PostEntity>) {
+        state.value = state.value.toMutableMap().apply {
+            posts.forEach { put(it.id, it) }
         }
     }
 
-    override fun updatePost(postId: String, transform: (SpacePost) -> SpacePost): SpacePost? {
-        val current = storage[postId] ?: return null
-        val updated = transform(current)
-        storage[postId] = updated
-        return updated
+    override suspend fun updateLastViewed(postId: String, viewedAt: Long) {
+        val current = state.value[postId] ?: return
+        insertOrReplacePost(current.copy(lastViewedAt = viewedAt))
     }
 
-    override fun markPostViewed(postId: String, viewedAt: Long) {
-        val current = storage[postId] ?: return
-        storage[postId] = current.copy(lastViewedAt = viewedAt)
+    override suspend fun deletePostsByIds(postIds: List<String>): Int {
+        val map = state.value.toMutableMap()
+        var removed = 0
+        postIds.forEach { if (map.remove(it) != null) removed++ }
+        state.value = map
+        return removed
     }
-
-    override fun evictOldPosts(
-        ttlCutoffMillis: Long,
-        minRetainedPosts: Int,
-        maxCachedPosts: Int,
-        protectedPostIds: Set<String>
-    ): Int = 0
 }
 
 private class FakeUserInteractionsDao : UserInteractionsDao {
     private var nextDbId = 1L
-    private val items = mutableListOf<UserInteraction>()
+    private val state = MutableStateFlow<List<UserInteractionEntity>>(emptyList())
 
-    override fun getAllInteractionsOrdered(): List<UserInteraction> = items.sortedBy { it.dbId }
+    override fun observeAllOrdered(): Flow<List<UserInteractionEntity>> =
+        state.map { list -> list.sortedBy { it.dbId } }
 
-    override fun getPendingOrFailedInteractionsOrdered(): List<UserInteraction> =
-        items.filter { it.status == InteractionStatus.PENDING || it.status == InteractionStatus.FAILED }
-            .sortedBy { it.dbId }
+    override suspend fun getAllOrdered(): List<UserInteractionEntity> =
+        state.value.sortedBy { it.dbId }
 
-    override fun getActivePostIds(): Set<String> =
-        getPendingOrFailedInteractionsOrdered().map { it.postId }.toSet()
+    override suspend fun getByStatusesOrdered(
+        statuses: List<InteractionStatus>
+    ): List<UserInteractionEntity> =
+        state.value.filter { it.status in statuses }.sortedBy { it.dbId }
 
-    override fun enqueue(interaction: UserInteraction): UserInteraction {
-        items.removeAll { it.id == interaction.id }
-        val saved = interaction.copy(dbId = nextDbId++)
-        items.add(saved)
-        return saved
+    override suspend fun getActivePostIds(statuses: List<InteractionStatus>): List<String> =
+        getByStatusesOrdered(statuses).map { it.postId }.distinct()
+
+    override suspend fun enqueue(interaction: UserInteractionEntity): Long {
+        val dbId = nextDbId++
+        val saved = interaction.copy(dbId = dbId)
+        state.value = state.value.filterNot { it.requestId == interaction.requestId } + saved
+        return dbId
     }
 
-    override fun deleteByRequestId(requestId: String) {
-        items.removeAll { it.id == requestId }
+    override suspend fun deleteByRequestId(requestId: String) {
+        state.value = state.value.filterNot { it.requestId == requestId }
     }
 
-    override fun updateStatus(
+    override suspend fun updateStatus(
         requestId: String,
         status: InteractionStatus,
         failureCount: Int,
         updatedAt: Long
     ) {
-        val idx = items.indexOfFirst { it.id == requestId }
-        if (idx >= 0) {
-            items[idx] = items[idx].copy(
-                status = status,
-                failureCount = failureCount,
-                updatedAt = updatedAt
-            )
+        state.value = state.value.map {
+            if (it.requestId == requestId) {
+                it.copy(status = status, failureCount = failureCount, updatedAt = updatedAt)
+            } else {
+                it
+            }
         }
     }
 }

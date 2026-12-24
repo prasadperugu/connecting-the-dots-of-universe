@@ -1,16 +1,25 @@
 package dev.prasad.ctdou.ui.createpost
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -23,171 +32,231 @@ import androidx.compose.material.icons.filled.FormatItalic
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Title
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
-import dev.prasad.ctdou.ui.component.HtmlEncoder
 import dev.prasad.ctdou.ui.component.NativeHtmlText
+import dev.prasad.ctdou.ui.theme.MutedText
+import dev.prasad.ctdou.ui.theme.NebulaCyan
+import dev.prasad.ctdou.ui.theme.ObsidianBg
+import dev.prasad.ctdou.ui.theme.SlateText
+import dev.prasad.ctdou.ui.theme.SpaceHairline
+import dev.prasad.ctdou.ui.theme.SpaceSurface
+import dev.prasad.ctdou.ui.theme.SpaceSurfaceElevated
+import dev.prasad.ctdou.ui.theme.StarWhite
 
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CreatePostRoute(
+    onBackClicked: () -> Unit,
+    onPostSubmitted: () -> Unit,
+    viewModel: CreatePostViewModel = hiltViewModel()
+) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    CreatePostScreen(
+        uiState = uiState,
+        onBackClicked = onBackClicked,
+        onTitleChanged = viewModel::updateTitle,
+        onSummaryChanged = viewModel::updateSummary,
+        onContentHtmlChanged = viewModel::updateContentHtml,
+        onImageUrlChanged = viewModel::updateImageUrl,
+        onTogglePreview = viewModel::togglePreview,
+        onInsertHeading = viewModel::insertHeading,
+        onInsertBold = viewModel::insertBold,
+        onInsertItalic = viewModel::insertItalic,
+        onInsertBullet = viewModel::insertBullet,
+        onInsertCode = viewModel::insertCode,
+        onInsertLink = viewModel::insertLink,
+        onSubmit = {
+            if (viewModel.submitPost()) {
+                onPostSubmitted()
+            }
+        }
+    )
+}
+
 @Composable
 fun CreatePostScreen(
+    uiState: CreatePostUiState,
     onBackClicked: () -> Unit,
-    onPostCreated: (title: String, summary: String, contentHtml: String, imageUrl: String) -> Unit
+    onTitleChanged: (String) -> Unit,
+    onSummaryChanged: (String) -> Unit,
+    onContentHtmlChanged: (String) -> Unit,
+    onImageUrlChanged: (String) -> Unit,
+    onTogglePreview: () -> Unit,
+    onInsertHeading: () -> Unit,
+    onInsertBold: () -> Unit,
+    onInsertItalic: () -> Unit,
+    onInsertBullet: () -> Unit,
+    onInsertCode: () -> Unit,
+    onInsertLink: () -> Unit,
+    onSubmit: () -> Unit
 ) {
-    var title by remember { mutableStateOf("") }
-    var summary by remember { mutableStateOf("") }
-    var contentHtml by remember { mutableStateOf("") }
-    var imageUrl by remember { mutableStateOf("") }
-    var showPreview by remember { mutableStateOf(false) }
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = NebulaCyan,
+        unfocusedBorderColor = SpaceHairline,
+        focusedContainerColor = SpaceSurface,
+        unfocusedContainerColor = SpaceSurface,
+        focusedTextColor = StarWhite,
+        unfocusedTextColor = StarWhite,
+        focusedLabelColor = NebulaCyan,
+        unfocusedLabelColor = SlateText
+    )
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Create Space Post") },
-                navigationIcon = {
-                    IconButton(onClick = onBackClicked) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant
-                )
-            )
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBg)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .displayCutoutPadding()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = SpaceSurface,
+                border = BorderStroke(1.dp, SpaceHairline),
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onBackClicked)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = StarWhite, modifier = Modifier.size(20.dp))
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Text("Create Space Post", color = StarWhite, fontSize = 18.sp, fontWeight = FontWeight.Bold)
         }
-    ) { padding ->
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
                 .verticalScroll(rememberScrollState())
-                .padding(16.dp)
+                .padding(horizontal = 20.dp, vertical = 8.dp)
         ) {
             Text(
-                text = "Share a space discovery or news update",
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.primary
+                text = "Share a discovery with the cosmos feed",
+                color = SlateText,
+                fontSize = 13.sp
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
 
             OutlinedTextField(
-                value = title,
-                onValueChange = { title = it },
+                value = uiState.title,
+                onValueChange = onTitleChanged,
                 label = { Text("Post Title *") },
+                shape = RoundedCornerShape(14.dp),
+                colors = fieldColors,
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(Modifier.height(12.dp))
 
             OutlinedTextField(
-                value = summary,
-                onValueChange = { summary = it },
+                value = uiState.summary,
+                onValueChange = onSummaryChanged,
                 label = { Text("Short Summary") },
+                shape = RoundedCornerShape(14.dp),
+                colors = fieldColors,
                 modifier = Modifier.fillMaxWidth(),
                 maxLines = 3
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(Modifier.height(16.dp))
 
-            // Post Editor Toolbar + HTML Encoder (sd_newsfeed.pdf Figure 3.9)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = "Rich Content Editor",
-                    style = MaterialTheme.typography.labelLarge
-                )
+                Text("Rich Content Editor", color = StarWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 FilterChip(
-                    selected = showPreview,
-                    onClick = { showPreview = !showPreview },
-                    label = { Text(if (showPreview) "Edit HTML" else "Preview") }
+                    selected = uiState.showPreview,
+                    onClick = onTogglePreview,
+                    label = { Text(if (uiState.showPreview) "Edit HTML" else "Preview") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = NebulaCyan,
+                        selectedLabelColor = ObsidianBg,
+                        containerColor = SpaceSurface,
+                        labelColor = SlateText
+                    )
                 )
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(Modifier.height(6.dp))
 
+            val chipColors = AssistChipDefaults.assistChipColors(
+                containerColor = SpaceSurface,
+                labelColor = StarWhite,
+                leadingIconContentColor = NebulaCyan
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                AssistChip(
-                    onClick = { contentHtml = HtmlEncoder.appendLineTag(contentHtml, "h2", "Section Heading") },
-                    label = { Text("H2") },
-                    leadingIcon = { Icon(Icons.Default.Title, contentDescription = null) }
-                )
-                AssistChip(
-                    onClick = { contentHtml = HtmlEncoder.wrapTag(contentHtml, "b", "bold text") },
-                    label = { Text("Bold") },
-                    leadingIcon = { Icon(Icons.Default.FormatBold, contentDescription = null) }
-                )
-                AssistChip(
-                    onClick = { contentHtml = HtmlEncoder.wrapTag(contentHtml, "i", "italic text") },
-                    label = { Text("Italic") },
-                    leadingIcon = { Icon(Icons.Default.FormatItalic, contentDescription = null) }
-                )
-                AssistChip(
-                    onClick = { contentHtml = HtmlEncoder.appendBullet(contentHtml, "Key finding") },
-                    label = { Text("List") },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = null) }
-                )
-                AssistChip(
-                    onClick = { contentHtml = HtmlEncoder.wrapTag(contentHtml, "code", "JWST-NIRSpec") },
-                    label = { Text("Code") },
-                    leadingIcon = { Icon(Icons.Default.Code, contentDescription = null) }
-                )
-                AssistChip(
-                    onClick = { contentHtml = HtmlEncoder.appendLink(contentHtml, "NASA Source", "https://www.nasa.gov") },
-                    label = { Text("Link") },
-                    leadingIcon = { Icon(Icons.Default.Link, contentDescription = null) }
-                )
+                AssistChip(onClick = onInsertHeading, label = { Text("H2") }, leadingIcon = { Icon(Icons.Default.Title, null, modifier = Modifier.size(16.dp)) }, colors = chipColors)
+                AssistChip(onClick = onInsertBold, label = { Text("Bold") }, leadingIcon = { Icon(Icons.Default.FormatBold, null, modifier = Modifier.size(16.dp)) }, colors = chipColors)
+                AssistChip(onClick = onInsertItalic, label = { Text("Italic") }, leadingIcon = { Icon(Icons.Default.FormatItalic, null, modifier = Modifier.size(16.dp)) }, colors = chipColors)
+                AssistChip(onClick = onInsertBullet, label = { Text("List") }, leadingIcon = { Icon(Icons.AutoMirrored.Filled.FormatListBulleted, null, modifier = Modifier.size(16.dp)) }, colors = chipColors)
+                AssistChip(onClick = onInsertCode, label = { Text("Code") }, leadingIcon = { Icon(Icons.Default.Code, null, modifier = Modifier.size(16.dp)) }, colors = chipColors)
+                AssistChip(onClick = onInsertLink, label = { Text("Link") }, leadingIcon = { Icon(Icons.Default.Link, null, modifier = Modifier.size(16.dp)) }, colors = chipColors)
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(Modifier.height(8.dp))
 
-            if (showPreview) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            if (uiState.showPreview) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = SpaceSurfaceElevated,
+                    border = BorderStroke(1.dp, SpaceHairline),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Box(modifier = Modifier.padding(14.dp)) {
-                        val previewHtml = contentHtml.ifBlank {
-                            "<h1>${title.ifBlank { "Post Preview" }}</h1><p>${summary.ifBlank { "Your formatted content appears here." }}</p>"
+                        val previewHtml = uiState.contentHtml.ifBlank {
+                            "<h1>${uiState.title.ifBlank { "Post Preview" }}</h1><p>${uiState.summary.ifBlank { "Your formatted content appears here." }}</p>"
                         }
-                        NativeHtmlText(html = previewHtml)
+                        NativeHtmlText(
+                            html = previewHtml,
+                            linkColor = NebulaCyan,
+                            codeBackground = ObsidianBg
+                        )
                     }
                 }
             } else {
                 OutlinedTextField(
-                    value = contentHtml,
-                    onValueChange = { contentHtml = it },
-                    label = { Text("HTML Content (use toolbar or type tags)") },
+                    value = uiState.contentHtml,
+                    onValueChange = onContentHtmlChanged,
+                    label = { Text("HTML Content (toolbar or tags)") },
+                    shape = RoundedCornerShape(14.dp),
+                    colors = fieldColors,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(150.dp),
@@ -195,44 +264,54 @@ fun CreatePostScreen(
                 )
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(Modifier.height(12.dp))
 
             OutlinedTextField(
-                value = imageUrl,
-                onValueChange = { imageUrl = it },
+                value = uiState.imageUrl,
+                onValueChange = onImageUrlChanged,
                 label = { Text("Image URL (Optional)") },
+                placeholder = { Text("https://…", color = MutedText) },
+                shape = RoundedCornerShape(14.dp),
+                colors = fieldColors,
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true
             )
 
-            if (imageUrl.startsWith("https://") || imageUrl.startsWith("http://")) {
-                Spacer(modifier = Modifier.height(12.dp))
+            if (uiState.imageUrl.startsWith("https://") || uiState.imageUrl.startsWith("http://")) {
+                Spacer(Modifier.height(12.dp))
                 AsyncImage(
-                    model = imageUrl,
+                    model = uiState.imageUrl,
                     contentDescription = "Post attachment preview",
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(160.dp)
-                        .clip(RoundedCornerShape(8.dp)),
+                        .clip(RoundedCornerShape(16.dp)),
                     contentScale = ContentScale.Crop
                 )
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(Modifier.height(22.dp))
 
             Button(
-                onClick = {
-                    if (title.isNotBlank()) {
-                        onPostCreated(title, summary, contentHtml, imageUrl)
-                    }
-                },
-                enabled = title.isNotBlank(),
-                modifier = Modifier.fillMaxWidth()
+                onClick = onSubmit,
+                enabled = uiState.canSubmit,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = NebulaCyan,
+                    contentColor = ObsidianBg,
+                    disabledContainerColor = SpaceSurfaceElevated,
+                    disabledContentColor = MutedText
+                ),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
             ) {
-                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null)
-                Spacer(modifier = Modifier.padding(horizontal = 4.dp))
-                Text("POST SPACE UPDATE")
+                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("POST SPACE UPDATE", fontWeight = FontWeight.Bold)
             }
+
+            Spacer(Modifier.height(24.dp))
         }
     }
 }

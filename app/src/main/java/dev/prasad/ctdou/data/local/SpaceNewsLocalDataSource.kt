@@ -1,137 +1,147 @@
 package dev.prasad.ctdou.data.local
 
+import dev.prasad.ctdou.data.local.room.toDomain
+import dev.prasad.ctdou.data.local.room.toEntity
 import dev.prasad.ctdou.model.InteractionStatus
 import dev.prasad.ctdou.model.SpacePost
 import dev.prasad.ctdou.model.UserInteraction
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+import javax.inject.Singleton
 
 /**
- * Local SSOT wrapper around PostsDao & UserInteractionsDao (sd_newsfeed.pdf Step 4).
+ * Local Single Source of Truth (SSOT) backed by Room DAOs (sd_newsfeed.pdf Step 4).
  *
- * Emits reactive snapshots to the repository and enforces the hybrid cache eviction policy:
+ * Room automatically re-emits Flows on table writes, enforcing Backend -> Local DB -> UI.
+ * Also applies the hybrid cache eviction policy:
  * - TTL: 15 days default for regular posts
  * - Minimum threshold: keep at least 50 posts for offline reading
- * - LRU: prioritize recently viewed posts when exceeding maxCachedPosts
+ * - LRU: evict least-recently-viewed posts when exceeding maxCachedPosts
  */
-class SpaceNewsLocalDataSource(
+@Singleton
+class SpaceNewsLocalDataSource @Inject constructor(
     private val postsDao: PostsDao,
-    private val interactionsDao: UserInteractionsDao,
-    private val ttlMillis: Long = TimeUnit.DAYS.toMillis(DEFAULT_TTL_DAYS),
-    private val minRetainedPosts: Int = DEFAULT_MIN_RETAINED_POSTS,
-    private val maxCachedPosts: Int = DEFAULT_MAX_CACHED_POSTS
+    private val interactionsDao: UserInteractionsDao
 ) {
-    private val _posts = MutableStateFlow<List<SpacePost>>(emptyList())
-    val posts: Flow<List<SpacePost>> = _posts.asStateFlow()
+    private val ttlMillis: Long = TimeUnit.DAYS.toMillis(DEFAULT_TTL_DAYS)
+    private val minRetainedPosts: Int = DEFAULT_MIN_RETAINED_POSTS
+    private val maxCachedPosts: Int = DEFAULT_MAX_CACHED_POSTS
 
-    private val _interactions = MutableStateFlow<List<UserInteraction>>(emptyList())
-    val interactions: Flow<List<UserInteraction>> = _interactions.asStateFlow()
+    val posts: Flow<List<SpacePost>> =
+        postsDao.observeAllPosts().map { entities -> entities.map { it.toDomain() } }
 
-    private val lock = Any()
-
-    fun loadInitialCache() {
-        synchronized(lock) {
-            emitCurrentPostsLocked()
-            emitCurrentInteractionsLocked()
-        }
-    }
+    val interactions: Flow<List<UserInteraction>> =
+        interactionsDao.observeAllOrdered().map { entities -> entities.map { it.toDomain() } }
 
     fun observePost(postId: String): Flow<SpacePost?> =
-        posts.map { list -> list.firstOrNull { it.id == postId } }
+        postsDao.observePostById(postId).map { it?.toDomain() }
 
-    fun getCurrentPosts(): List<SpacePost> = _posts.value
+    suspend fun getCurrentPosts(): List<SpacePost> =
+        postsDao.getAllPosts().map { it.toDomain() }
 
-    fun upsertPosts(newPosts: List<SpacePost>) {
-        synchronized(lock) {
-            val protectedIds = interactionsDao.getActivePostIds()
-            postsDao.upsertPostsPreservingState(newPosts, protectedIds)
-            emitCurrentPostsLocked()
+    suspend fun upsertPosts(newPosts: List<SpacePost>, nowMillis: Long = System.currentTimeMillis()) {
+        if (newPosts.isEmpty()) return
+        val protectedIds = interactionsDao.getActivePostIds().toSet()
+        val existingById = postsDao.getAllPosts().associateBy { it.id }
+
+        val merged = newPosts.map { incoming ->
+            val existing = existingById[incoming.id]?.toDomain()
+            when {
+                existing == null -> incoming.copy(cachedAt = nowMillis)
+                existing.isUserCreated || incoming.id in protectedIds -> {
+                    existing.copy(
+                        title = if (existing.isUserCreated) existing.title else incoming.title,
+                        summary = if (existing.isUserCreated) existing.summary else incoming.summary,
+                        contentHtml = if (existing.isUserCreated) existing.contentHtml else incoming.contentHtml,
+                        imageUrl = if (existing.isUserCreated) existing.imageUrl else incoming.imageUrl,
+                        cachedAt = nowMillis
+                    )
+                }
+                else -> incoming.copy(
+                    likeCount = maxOf(incoming.likeCount, existing.likeCount),
+                    shareCount = maxOf(incoming.shareCount, existing.shareCount),
+                    isLiked = existing.isLiked,
+                    isShared = existing.isShared,
+                    isBookmarked = existing.isBookmarked,
+                    lastViewedAt = existing.lastViewedAt,
+                    cachedAt = nowMillis
+                )
+            }.toEntity()
         }
+        postsDao.insertOrReplacePosts(merged)
     }
 
-    fun addPost(post: SpacePost) {
-        synchronized(lock) {
-            postsDao.insertOrReplacePost(post)
-            emitCurrentPostsLocked()
-        }
+    suspend fun addPost(post: SpacePost) {
+        postsDao.insertOrReplacePost(post.toEntity())
     }
 
-    fun updatePost(postId: String, transform: (SpacePost) -> SpacePost): SpacePost? {
-        synchronized(lock) {
-            val updated = postsDao.updatePost(postId, transform)
-            if (updated != null) {
-                emitCurrentPostsLocked()
+    suspend fun updatePost(postId: String, transform: (SpacePost) -> SpacePost): SpacePost? {
+        val current = postsDao.getPostById(postId)?.toDomain() ?: return null
+        val updated = transform(current)
+        postsDao.insertOrReplacePost(updated.toEntity())
+        return updated
+    }
+
+    suspend fun markPostViewed(postId: String, viewedAt: Long = System.currentTimeMillis()) {
+        postsDao.updateLastViewed(postId, viewedAt)
+    }
+
+    suspend fun applyEvictionPolicy(nowMillis: Long = System.currentTimeMillis()): Int {
+        val allPosts = postsDao.getAllPosts().map { it.toDomain() }
+        val totalCount = allPosts.size
+        if (totalCount <= minRetainedPosts) return 0
+
+        val protectedIds = interactionsDao.getActivePostIds().toSet()
+        val evictable = allPosts
+            .filter { !it.isUserCreated && !it.isBookmarked && it.id !in protectedIds }
+            .sortedWith(compareBy<SpacePost> { it.lastViewedAt }.thenBy { it.cachedAt })
+
+        val ttlCutoff = nowMillis - ttlMillis
+        val maxAllowedRemovals = (totalCount - minRetainedPosts).coerceAtLeast(0)
+        val toRemove = linkedSetOf<String>()
+
+        for (post in evictable) {
+            if (toRemove.size >= maxAllowedRemovals) break
+            if (post.cachedAt in 1 until ttlCutoff) {
+                toRemove.add(post.id)
             }
-            return updated
         }
-    }
 
-    fun markPostViewed(postId: String, viewedAt: Long = System.currentTimeMillis()) {
-        synchronized(lock) {
-            postsDao.markPostViewed(postId, viewedAt)
-            emitCurrentPostsLocked()
-        }
-    }
-
-    fun applyEvictionPolicy(nowMillis: Long = System.currentTimeMillis()): Int {
-        synchronized(lock) {
-            val protectedIds = interactionsDao.getActivePostIds()
-            val evicted = postsDao.evictOldPosts(
-                ttlCutoffMillis = nowMillis - ttlMillis,
-                minRetainedPosts = minRetainedPosts,
-                maxCachedPosts = maxCachedPosts,
-                protectedPostIds = protectedIds
-            )
-            if (evicted > 0) {
-                emitCurrentPostsLocked()
+        if (totalCount - toRemove.size > maxCachedPosts) {
+            for (post in evictable) {
+                if (toRemove.size >= maxAllowedRemovals) break
+                if (post.id !in toRemove) {
+                    toRemove.add(post.id)
+                    if (totalCount - toRemove.size <= maxCachedPosts) break
+                }
             }
-            return evicted
         }
+
+        return if (toRemove.isEmpty()) 0 else postsDao.deletePostsByIds(toRemove.toList())
     }
 
-    fun enqueueInteraction(interaction: UserInteraction): UserInteraction {
-        synchronized(lock) {
-            val saved = interactionsDao.enqueue(interaction)
-            emitCurrentInteractionsLocked()
-            return saved
-        }
+    suspend fun enqueueInteraction(interaction: UserInteraction): UserInteraction {
+        val rowId = interactionsDao.enqueue(interaction.toEntity())
+        return interaction.copy(dbId = rowId)
     }
 
-    fun removeInteraction(interactionId: String) {
-        synchronized(lock) {
-            interactionsDao.deleteByRequestId(interactionId)
-            emitCurrentInteractionsLocked()
-        }
+    suspend fun removeInteraction(interactionId: String) {
+        interactionsDao.deleteByRequestId(interactionId)
     }
 
-    fun updateInteractionStatus(
+    suspend fun updateInteractionStatus(
         interactionId: String,
         status: InteractionStatus,
         failureCount: Int,
         updatedAt: Long = System.currentTimeMillis()
     ) {
-        synchronized(lock) {
-            interactionsDao.updateStatus(interactionId, status, failureCount, updatedAt)
-            emitCurrentInteractionsLocked()
-        }
+        interactionsDao.updateStatus(interactionId, status, failureCount, updatedAt)
     }
 
-    fun getPendingOrFailedInteractionsOrdered(): List<UserInteraction> {
-        synchronized(lock) {
-            return interactionsDao.getPendingOrFailedInteractionsOrdered()
-        }
-    }
-
-    private fun emitCurrentPostsLocked() {
-        _posts.value = postsDao.getAllPosts()
-    }
-
-    private fun emitCurrentInteractionsLocked() {
-        _interactions.value = interactionsDao.getAllInteractionsOrdered()
-    }
+    suspend fun getPendingOrFailedInteractionsOrdered(): List<UserInteraction> =
+        interactionsDao.getByStatusesOrdered().map { it.toDomain() }
 
     companion object {
         const val DEFAULT_TTL_DAYS = 15L

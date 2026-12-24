@@ -1,21 +1,39 @@
 package dev.prasad.ctdou.data.local
 
-import dev.prasad.ctdou.model.SpacePost
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import dev.prasad.ctdou.data.local.room.PostEntity
+import kotlinx.coroutines.flow.Flow
 
 /**
- * Relational DAO abstraction for cached posts (sd_newsfeed.pdf Figure 3.7).
+ * Room DAO for cached posts (sd_newsfeed.pdf Figure 3.7).
  */
+@Dao
 interface PostsDao {
-    fun getAllPosts(): List<SpacePost>
-    fun getPostById(postId: String): SpacePost?
-    fun insertOrReplacePost(post: SpacePost)
-    fun upsertPostsPreservingState(newPosts: List<SpacePost>, protectedPostIds: Set<String>)
-    fun updatePost(postId: String, transform: (SpacePost) -> SpacePost): SpacePost?
-    fun markPostViewed(postId: String, viewedAt: Long)
-    fun evictOldPosts(
-        ttlCutoffMillis: Long,
-        minRetainedPosts: Int,
-        maxCachedPosts: Int,
-        protectedPostIds: Set<String>
-    ): Int
+
+    @Query("SELECT * FROM posts ORDER BY is_user_created DESC, published_at DESC, sort_order DESC")
+    fun observeAllPosts(): Flow<List<PostEntity>>
+
+    @Query("SELECT * FROM posts WHERE id = :postId LIMIT 1")
+    fun observePostById(postId: String): Flow<PostEntity?>
+
+    @Query("SELECT * FROM posts ORDER BY is_user_created DESC, published_at DESC, sort_order DESC")
+    suspend fun getAllPosts(): List<PostEntity>
+
+    @Query("SELECT * FROM posts WHERE id = :postId LIMIT 1")
+    suspend fun getPostById(postId: String): PostEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertOrReplacePost(post: PostEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertOrReplacePosts(posts: List<PostEntity>)
+
+    @Query("UPDATE posts SET last_viewed_at = :viewedAt WHERE id = :postId")
+    suspend fun updateLastViewed(postId: String, viewedAt: Long)
+
+    @Query("DELETE FROM posts WHERE id IN (:postIds)")
+    suspend fun deletePostsByIds(postIds: List<String>): Int
 }
