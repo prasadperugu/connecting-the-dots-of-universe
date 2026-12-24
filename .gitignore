@@ -1,0 +1,28 @@
+# Build & Gradle Caches
+/build
+app/build
+.gradle
+.kotlin
+
+# Local environment (SDK paths, secrets)
+local.properties
+
+# Android Studio / IntelliJ IDEA temporary files
+.idea/workspace.xml
+.idea/caches
+.idea/libraries
+.idea/modules.xml
+.idea/navEditor.xml
+.idea/assetWizardSettings.xml
+.idea/deploymentTargetSelector.xml
+.idea/shelf
+*.iml
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Build logs and captures
+/captures
+.externalNativeBuild
+.cxx
