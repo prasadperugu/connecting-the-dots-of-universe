@@ -4,7 +4,18 @@ app/build
 .gradle
 .kotlin
 
-# Local environment (SDK paths, secrets)
+# Release outputs & signed artifacts (never commit binaries or mappings)
+app/release/
+*.apk
+*.aab
+*.ap_
+*.dex
+mapping.txt
+
+# Signing keys & local secrets
+*.jks
+*.keystore
+keystore.properties
 local.properties
 
 # Android Studio / IntelliJ IDEA temporary files
@@ -16,6 +27,7 @@ local.properties
 .idea/assetWizardSettings.xml
 .idea/deploymentTargetSelector.xml
 .idea/shelf
+.idea/appInsightsSettings.xml
 *.iml
 
 # OS generated files
